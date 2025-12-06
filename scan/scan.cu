@@ -27,6 +27,46 @@ static inline int nextPow2(int n) {
     return n;
 }
 
+__global__ void kernal_upweek(int* data, int n, int step){
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int index = idx * step + step - 1;
+    if(index < n){
+        int left = index - (step >> 1);
+        data[index] += data[left];
+    }
+}
+
+__global__ void kernal_downweek(int* data, int n, int step){
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int index = idx * step + step - 1;
+    if(index < n){
+        int left = index - (step >> 1);
+        int t = data[left];
+        data[left] = data[index];
+        data[index] += t;
+    }
+}
+
+__global__ void kernal_mark_equals(const int* input, int* flags, int n){
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if(idx < n){
+        if(idx + 1 < n && input[idx] == input[idx + 1]){
+            flags[idx] = 1;
+        } else {
+            flags[idx] = 0;
+        }
+    }
+}
+
+__global__ void kernal_scatter_repeats(const int* flags, const int* positions, int* output, int n){
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if(idx < n){
+        if(flags[idx] == 1){
+            int pos = positions[idx];
+            output[pos] = idx;
+        }
+    }
+}
 // exclusive_scan --
 //
 // Implementation of an exclusive scan on global memory array `input`,
@@ -53,8 +93,33 @@ void exclusive_scan(int* input, int N, int* result)
     // on the CPU.  Your implementation will need to make multiple calls
     // to CUDA kernel functions (that you must write) to implement the
     // scan.
+    int m = nextPow2(N);
+    cudaMemcpy(result, input, N * sizeof(int), cudaMemcpyDeviceToDevice);
+    cudaMemset(result + N, 0, (m - N) * sizeof(int));
 
+    for(int d=0;(1<<d)<m;d++){
+        int step = 1 << (d+1);
+        int num_k = (m+step-1)/step;
+        int blocks = (num_k + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK;
+        // launch kernel
+        kernal_upweek<<<blocks, THREADS_PER_BLOCK>>>(result, m, step);
+        cudaDeviceSynchronize();
+    }
 
+    cudaMemset(result + (m - 1), 0, sizeof(int));
+
+    int maxd = 0;
+    while((1<<maxd)<m) {
+        ++maxd;
+    }
+    for(int d=maxd-1;d>=0;d--){
+        int step = 1 << (d+1);
+        int num_k = (m+step-1)/step;
+        int blocks = (num_k + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK;
+        // launch kernel
+        kernal_downweek<<<blocks, THREADS_PER_BLOCK>>>(result, m, step);
+        cudaDeviceSynchronize();
+    }
 }
 
 
@@ -160,8 +225,37 @@ int find_repeats(int* device_input, int length, int* device_output) {
     // exclusive_scan function with them. However, your implementation
     // must ensure that the results of find_repeats are correct given
     // the actual array length.
+    int rounded = nextPow2(length);
+    int *d_flags = nullptr;
+    int *d_positions = nullptr;
 
-    return 0; 
+    cudaMalloc((void **)&d_flags, rounded * sizeof(int));
+    cudaMalloc((void **)&d_positions, rounded * sizeof(int));
+
+    // Step 1: Identify repeats
+    int blocks = (length + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK;
+    kernal_mark_equals<<<blocks, THREADS_PER_BLOCK>>>((const int*)device_input, d_flags, length);
+    cudaDeviceSynchronize();
+
+    // Step 2: Exclusive scan on flags to get positions
+    exclusive_scan(d_flags, length, d_positions);
+    cudaDeviceSynchronize();
+
+    // Step 3: Scatter the indices of repeats to output array
+    kernal_scatter_repeats<<<blocks, THREADS_PER_BLOCK>>>(d_flags, d_positions, device_output, length);
+    cudaDeviceSynchronize();
+
+    // Step 4: Get the total number of repeats
+    int total_repeats = 0;
+    cudaMemcpy(&total_repeats, d_positions + length - 1, sizeof(int), cudaMemcpyDeviceToHost);
+    int last_flag = 0;
+    cudaMemcpy(&last_flag, d_flags + length - 1, sizeof(int), cudaMemcpyDeviceToHost);
+    total_repeats += last_flag;
+
+    cudaFree(d_flags);
+    cudaFree(d_positions);
+
+    return total_repeats;
 }
 
 
